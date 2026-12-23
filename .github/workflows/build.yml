@@ -1,0 +1,97 @@
+name: 编译 ZWRT U-Boot（G7615V1 / G7615V2 / F7005TV3）
+
+on:
+  workflow_dispatch:
+    inputs:
+      boards:
+        description: "编译目标 BOARDS_FILTER"
+        required: true
+        default: "g7615 g7615v2 f7005tv3 f7005tv3_probe"
+      uboot_ref:
+        description: "上游 fxfall/zwrt-uboot 分支或 commit"
+        required: false
+        default: "main"
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+env:
+  CROSS_COMPILE: aarch64-linux-gnu-
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 安装交叉编译与 DTS 依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            device-tree-compiler libssl-dev bc bison flex make python3 file
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: 拉取上游 fxfall/zwrt-uboot
+        run: |
+          REF="${{ github.event.inputs.uboot_ref || 'main' }}"
+          git clone --depth=1 --branch "${REF}" https://github.com/fxfall/zwrt-uboot.git "${GITHUB_WORKSPACE}/uboot"
+          echo "上游 HEAD: $(git -C "${GITHUB_WORKSPACE}/uboot" rev-parse --short=7 HEAD)"
+
+      - name: 编译 3 机型 U-Boot (.uimg)
+        working-directory: uboot
+        env:
+          BOARDS_FILTER: ${{ github.event.inputs.boards || 'g7615 g7615v2 f7005tv3 f7005tv3_probe' }}
+          JOBS: "4"
+        run: |
+          ./tools/zwrt_zte/build_all_zwrt_zte.sh "${GITHUB_WORKSPACE}/out"
+          echo "=== uimg 产物 ==="
+          ls -lh "${GITHUB_WORKSPACE}/out"/*.uimg
+
+      - name: 打包零依赖静态单文件安装器
+        working-directory: uboot
+        env:
+          STRIP: aarch64-linux-gnu-strip
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/out/installers"
+          for img in "${GITHUB_WORKSPACE}"/out/*.uimg; do
+            base="$(basename "$img" .uimg)"
+            slug="$(printf '%s' "$base" | sed -E 's/-zx27913[23](-probe-ro)?-uboot2026.*$//')"
+            if printf '%s' "$base" | grep -q "probe-ro"; then
+              slug="${slug}_probe"
+            fi
+            echo "==> 打包安装器: ${slug} <- $(basename "$img")"
+            ./tools/zwrt_zte/build_installer.sh \
+              --board "${slug}" \
+              --cc aarch64-linux-gnu-gcc \
+              "$img" "${GITHUB_WORKSPACE}/out/installers/zwrt-uboot-install-${slug}"
+          done
+          echo "=== 安装器列表 ==="
+          ls -lh "${GITHUB_WORKSPACE}/out/installers/"
+
+      - name: 生成校验清单
+        run: |
+          cd "${GITHUB_WORKSPACE}/out"
+          sha256sum *.uimg installers/* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: 发布 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: uboot-${{ github.run_number }}-${{ github.run_attempt }}
+          name: ZWRT U-Boot 三机型（G7615V1 / G7615V2 / F7005TV3）
+          body: |
+            ## ZWRT U-Boot 链式引导程序（U-Boot 2026.10）
+
+            - 上游：`fxfall/zwrt-uboot`（不含闭源微码，GPL-2.0+）
+            - 机型：`g7615`（G7615V1 / ZX279132）、`g7615v2`（G7615V2 / ZX279133）、`f7005tv3`（F7005TV3 / ZX279133）、`f7005tv3_probe`（只读探针版）
+
+            ### 安全提示
+            1. 这是第二阶段链式引导，原厂 Stage-1/2 一字节不动，双槽失效自动回退原厂系统。
+            2. `f7005tv3` 属「同族推演适配、待真机首测」，**务必先 TTL 纯内存试跑 `.uimg`（0 字节写 Flash）**，确认 Flash/网口/WebUI/内核引导正常后再用安装器 `--flash`。
+            3. 刷前保存 `--flash` 自动生成的 `/tmp/zwrt-boot-backup-*.bin`；出问题时可在原厂 U-Boot 下 `run ub_orig_bootcmd` 或安装器 `--uninstall` / `--rollback` 还原。
+          files: |
+            out/*.uimg
+            out/*.sym
+            out/installers/*
+            out/SHA256SUMS
